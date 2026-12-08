@@ -29,14 +29,17 @@ namespace souffle::ast::analysis {
  */
 class TypeConstraintsAnalysis : public ConstraintAnalysis<TypeVar> {
 public:
-    TypeConstraintsAnalysis(const TranslationUnit& tu) : tu(tu) {}
+    TypeConstraintsAnalysis(const TranslationUnit& tu)
+            : tu(tu), typeAnalysis(tu.getAnalysis<TypeAnalysis>()) {}
+    TypeConstraintsAnalysis(const TranslationUnit& tu, const TypeAnalysis& ta)
+            : tu(tu), typeAnalysis(ta) {}
 
 private:
     const TranslationUnit& tu;
     const TypeEnvironment& typeEnv = tu.getAnalysis<TypeEnvironmentAnalysis>().getTypeEnvironment();
     const Program& program = tu.getProgram();
     const SumTypeBranchesAnalysis& sumTypesBranches = tu.getAnalysis<SumTypeBranchesAnalysis>();
-    const TypeAnalysis& typeAnalysis = tu.getAnalysis<TypeAnalysis>();
+    const TypeAnalysis& typeAnalysis;
     const FunctorAnalysis& functorAnalysis = tu.getAnalysis<FunctorAnalysis>();
 
     // Sinks = {head} ∪ {negated atoms}

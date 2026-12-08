@@ -88,6 +88,12 @@ public:
     static std::map<const Argument*, TypeSet> analyseTypes(const TranslationUnit& tu, const Clause& clause,
             TypeErrorAnalyzer* errorAnalyzer = nullptr, std::ostream* logs = nullptr);
 
+    /**
+     * Analyse a single clause to fixpoint without triggering full-program TypeAnalysis.
+     */
+    static std::map<const Argument*, TypeSet> analyseClauseTypes(
+            const TranslationUnit& tu, const Clause& clause);
+
     // Checks whether an argument has been assigned a valid type
     bool hasValidTypeInfo(const Argument& argument) const;
     /** Check whether a functor declaration has valid type info */
@@ -147,6 +153,9 @@ private:
     bool analyseNumericConstants(const TranslationUnit& translationUnit);
     bool analyseAggregators(const TranslationUnit& translationUnit);
     bool analyseBinaryConstraints(const TranslationUnit& translationUnit);
+
+    std::map<const Argument*, TypeSet> analyseClauseFixpoint(const TranslationUnit& translationUnit,
+            const Clause& clause, TypeErrorAnalyzer* errAnalyzer, std::ostream* debugStream);
 
     bool isFloat(const Argument* argument) const;
     bool isUnsigned(const Argument* argument) const;

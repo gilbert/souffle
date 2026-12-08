@@ -293,7 +293,7 @@ bool MaterializeAggregationQueriesTransformer::materializeAggregationQueries(
 
             // compute types before the clause gets modified
             if (!clauseArgTypes) {
-                clauseArgTypes = analysis::TypeAnalysis::analyseTypes(translationUnit, clause);
+                clauseArgTypes = analysis::TypeAnalysis::analyseClauseTypes(translationUnit, clause);
             }
 
             // begin materialisation process

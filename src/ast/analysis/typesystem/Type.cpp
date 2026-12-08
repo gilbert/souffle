@@ -131,6 +131,14 @@ std::map<const Argument*, TypeSet> TypeAnalysis::analyseTypes(const TranslationU
     return TypeConstraintsAnalysis(tu).analyse(clause, errorAnalyzer, logs);
 }
 
+std::map<const Argument*, TypeSet> TypeAnalysis::analyseClauseTypes(
+        const TranslationUnit& tu, const Clause& clause) {
+    TypeAnalysis local;
+    local.typeEnv = &tu.getAnalysis<TypeEnvironmentAnalysis>().getTypeEnvironment();
+    local.functorAnalysis = &tu.getAnalysis<FunctorAnalysis>();
+    return local.analyseClauseFixpoint(tu, clause, nullptr, nullptr);
+}
+
 void TypeAnalysis::print(std::ostream& os) const {
     os << "-- Analysis logs --" << std::endl;
     os << analysisLogs.str() << std::endl;
@@ -509,6 +517,122 @@ bool TypeAnalysis::isSymbol(const Argument* argument) const {
     return isOfKind(getTypes(argument), TypeAttribute::Symbol);
 }
 
+std::map<const Argument*, TypeSet> TypeAnalysis::analyseClauseFixpoint(
+        const TranslationUnit& translationUnit, const Clause& clause, TypeErrorAnalyzer* errAnalyzer,
+        std::ostream* debugStream) {
+    std::map<const Argument*, TypeSet> clauseArgumentTypes;
+    bool clauseChanged = true;
+    while (clauseChanged) {
+        clauseChanged = false;
+        clauseArgumentTypes =
+                TypeConstraintsAnalysis(translationUnit, *this).analyse(clause, errAnalyzer, debugStream);
+        for (const auto& [arg, ts] : clauseArgumentTypes) {
+            argumentTypes[arg] = ts;
+        }
+
+        // Analyse intrinsic-functor types in this clause
+        visit(clause, [&](const IntrinsicFunctor& functor) {
+            auto candidates = getValidIntrinsicFunctorOverloads(functor);
+            if (candidates.empty()) {
+                if (contains(functorInfo, &functor)) {
+                    functorInfo.erase(&functor);
+                    clauseChanged = true;
+                }
+                return;
+            }
+            const auto* curInfo = &candidates.front().get();
+            if (contains(functorInfo, &functor) && functorInfo.at(&functor) == curInfo) {
+                return;
+            }
+            functorInfo[&functor] = curInfo;
+            clauseChanged = true;
+        });
+
+        // Deduce numeric-constant polymorphism in this clause
+        visit(clause, [&](const NumericConstant& numericConstant) {
+            auto setNCT = [&](NumericConstant::Type ncType) {
+                if (contains(numericConstantType, &numericConstant) &&
+                        numericConstantType.at(&numericConstant) == ncType) {
+                    return;
+                }
+                clauseChanged = true;
+                numericConstantType[&numericConstant] = ncType;
+            };
+            if (numericConstant.getFixedType().has_value()) {
+                setNCT(numericConstant.getFixedType().value());
+                return;
+            }
+            const TypeSet& types = getTypes(&numericConstant);
+            auto hasOfKind = [&](TypeAttribute kind) -> bool {
+                return any_of(types, [&](const analysis::Type& type) { return isOfKind(type, kind); });
+            };
+            if (hasOfKind(TypeAttribute::Signed)) {
+                setNCT(NumericConstant::Type::Int);
+            } else if (hasOfKind(TypeAttribute::Unsigned)) {
+                setNCT(NumericConstant::Type::Uint);
+            } else if (hasOfKind(TypeAttribute::Float)) {
+                setNCT(NumericConstant::Type::Float);
+            } else {
+                if (contains(numericConstantType, &numericConstant)) {
+                    numericConstantType.erase(&numericConstant);
+                    clauseChanged = true;
+                }
+            }
+        });
+
+        // Deduce aggregator polymorphism in this clause
+        visit(clause, [&](const IntrinsicAggregator& agg) {
+            if (isOverloadedAggregator(agg.getBaseOperator())) {
+                auto* targetExpression = agg.getTargetExpression();
+                TypeAttribute attr = TypeAttribute::Signed;
+                if (isFloat(targetExpression)) {
+                    attr = TypeAttribute::Float;
+                } else if (isUnsigned(targetExpression)) {
+                    attr = TypeAttribute::Unsigned;
+                }
+                auto overloadedType = convertOverloadedAggregator(agg.getBaseOperator(), attr);
+                if (!contains(aggregatorType, &agg) || aggregatorType.at(&agg) != overloadedType) {
+                    clauseChanged = true;
+                    aggregatorType[&agg] = overloadedType;
+                }
+            } else if (!contains(aggregatorType, &agg)) {
+                clauseChanged = true;
+                aggregatorType[&agg] = agg.getBaseOperator();
+            }
+        });
+
+        // Deduce binary-constraint polymorphism in this clause
+        visit(clause, [&](const BinaryConstraint& binaryConstraint) {
+            if (isOverloaded(binaryConstraint.getBaseOperator())) {
+                auto* leftArg = binaryConstraint.getLHS();
+                auto* rightArg = binaryConstraint.getRHS();
+                TypeAttribute attr = TypeAttribute::Signed;
+                if (isFloat(leftArg) && isFloat(rightArg)) {
+                    attr = TypeAttribute::Float;
+                } else if (isUnsigned(leftArg) && isUnsigned(rightArg)) {
+                    attr = TypeAttribute::Unsigned;
+                } else if (isSymbol(leftArg) && isSymbol(rightArg)) {
+                    attr = TypeAttribute::Symbol;
+                }
+                auto overloadedType = convertOverloadedConstraint(binaryConstraint.getBaseOperator(), attr);
+                if (!contains(constraintType, &binaryConstraint) ||
+                        constraintType.at(&binaryConstraint) != overloadedType) {
+                    clauseChanged = true;
+                    constraintType[&binaryConstraint] = overloadedType;
+                }
+            } else if (!contains(constraintType, &binaryConstraint)) {
+                clauseChanged = true;
+                constraintType[&binaryConstraint] = binaryConstraint.getBaseOperator();
+            }
+        });
+
+        if (debugStream != nullptr && !clauseChanged) {
+            annotatedClauses.emplace_back(createAnnotatedClause(&clause, clauseArgumentTypes));
+        }
+    }
+    return clauseArgumentTypes;
+}
+
 void TypeAnalysis::run(const TranslationUnit& translationUnit) {
     // Check if debugging information is being generated
     std::ostream* debugStream = nullptr;
@@ -525,115 +649,7 @@ void TypeAnalysis::run(const TranslationUnit& translationUnit) {
 
     // Per-clause fixpoint: type constraints never cross clause boundaries.
     for (const Clause* clause : program.getClauses()) {
-        bool clauseChanged = true;
-        while (clauseChanged) {
-            clauseChanged = false;
-            auto clauseArgumentTypes =
-                    analyseTypes(translationUnit, *clause, errorAnalyzer.get(), debugStream);
-            for (auto& [arg, ts] : clauseArgumentTypes) {
-                argumentTypes[arg] = std::move(ts);
-            }
-
-            // Analyse intrinsic-functor types in this clause
-            visit(*clause, [&](const IntrinsicFunctor& functor) {
-                auto candidates = getValidIntrinsicFunctorOverloads(functor);
-                if (candidates.empty()) {
-                    if (contains(functorInfo, &functor)) {
-                        functorInfo.erase(&functor);
-                        clauseChanged = true;
-                    }
-                    return;
-                }
-                const auto* curInfo = &candidates.front().get();
-                if (contains(functorInfo, &functor) && functorInfo.at(&functor) == curInfo) {
-                    return;
-                }
-                functorInfo[&functor] = curInfo;
-                clauseChanged = true;
-            });
-
-            // Deduce numeric-constant polymorphism in this clause
-            visit(*clause, [&](const NumericConstant& numericConstant) {
-                auto setNCT = [&](NumericConstant::Type ncType) {
-                    if (contains(numericConstantType, &numericConstant) &&
-                            numericConstantType.at(&numericConstant) == ncType) {
-                        return;
-                    }
-                    clauseChanged = true;
-                    numericConstantType[&numericConstant] = ncType;
-                };
-                if (numericConstant.getFixedType().has_value()) {
-                    setNCT(numericConstant.getFixedType().value());
-                    return;
-                }
-                const TypeSet& types = getTypes(&numericConstant);
-                auto hasOfKind = [&](TypeAttribute kind) -> bool {
-                    return any_of(types, [&](const analysis::Type& type) { return isOfKind(type, kind); });
-                };
-                if (hasOfKind(TypeAttribute::Signed)) {
-                    setNCT(NumericConstant::Type::Int);
-                } else if (hasOfKind(TypeAttribute::Unsigned)) {
-                    setNCT(NumericConstant::Type::Uint);
-                } else if (hasOfKind(TypeAttribute::Float)) {
-                    setNCT(NumericConstant::Type::Float);
-                } else {
-                    if (contains(numericConstantType, &numericConstant)) {
-                        numericConstantType.erase(&numericConstant);
-                        clauseChanged = true;
-                    }
-                }
-            });
-
-            // Deduce aggregator polymorphism in this clause
-            visit(*clause, [&](const IntrinsicAggregator& agg) {
-                if (isOverloadedAggregator(agg.getBaseOperator())) {
-                    auto* targetExpression = agg.getTargetExpression();
-                    TypeAttribute attr = TypeAttribute::Signed;
-                    if (isFloat(targetExpression)) {
-                        attr = TypeAttribute::Float;
-                    } else if (isUnsigned(targetExpression)) {
-                        attr = TypeAttribute::Unsigned;
-                    }
-                    auto overloadedType = convertOverloadedAggregator(agg.getBaseOperator(), attr);
-                    if (!contains(aggregatorType, &agg) || aggregatorType.at(&agg) != overloadedType) {
-                        clauseChanged = true;
-                        aggregatorType[&agg] = overloadedType;
-                    }
-                } else if (!contains(aggregatorType, &agg)) {
-                    clauseChanged = true;
-                    aggregatorType[&agg] = agg.getBaseOperator();
-                }
-            });
-
-            // Deduce binary-constraint polymorphism in this clause
-            visit(*clause, [&](const BinaryConstraint& binaryConstraint) {
-                if (isOverloaded(binaryConstraint.getBaseOperator())) {
-                    auto* leftArg = binaryConstraint.getLHS();
-                    auto* rightArg = binaryConstraint.getRHS();
-                    TypeAttribute attr = TypeAttribute::Signed;
-                    if (isFloat(leftArg) && isFloat(rightArg)) {
-                        attr = TypeAttribute::Float;
-                    } else if (isUnsigned(leftArg) && isUnsigned(rightArg)) {
-                        attr = TypeAttribute::Unsigned;
-                    } else if (isSymbol(leftArg) && isSymbol(rightArg)) {
-                        attr = TypeAttribute::Symbol;
-                    }
-                    auto overloadedType = convertOverloadedConstraint(binaryConstraint.getBaseOperator(), attr);
-                    if (!contains(constraintType, &binaryConstraint) ||
-                            constraintType.at(&binaryConstraint) != overloadedType) {
-                        clauseChanged = true;
-                        constraintType[&binaryConstraint] = overloadedType;
-                    }
-                } else if (!contains(constraintType, &binaryConstraint)) {
-                    clauseChanged = true;
-                    constraintType[&binaryConstraint] = binaryConstraint.getBaseOperator();
-                }
-            });
-
-            if (debugStream != nullptr && !clauseChanged) {
-                annotatedClauses.emplace_back(createAnnotatedClause(clause, clauseArgumentTypes));
-            }
-        }
+        analyseClauseFixpoint(translationUnit, *clause, errorAnalyzer.get(), debugStream);
     }
 
     // For refined type annotation printing
