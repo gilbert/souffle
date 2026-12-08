@@ -471,6 +471,8 @@ Own<ast::transform::PipelineTransformer> astTransformationPipeline(Global& glb) 
         void setDebugReport() override {
             if (auto* mt = as<ast::transform::MetaTransformer>(inner)) {
                 mt->setDebugReport();
+            } else {
+                inner = mk<ast::transform::DebugReporter>(std::move(inner));
             }
         }
 
@@ -484,6 +486,8 @@ Own<ast::transform::PipelineTransformer> astTransformationPipeline(Global& glb) 
         void disableTransformers(const std::set<std::string>& t) override {
             if (auto* mt = as<ast::transform::MetaTransformer>(inner)) {
                 mt->disableTransformers(t);
+            } else if (t.find(inner->getName()) != t.end() && inner->isSwitchable()) {
+                inner = mk<ast::transform::NullTransformer>();
             }
         }
 
@@ -520,10 +524,15 @@ Own<ast::transform::PipelineTransformer> astTransformationPipeline(Global& glb) 
             mk<ast::transform::RemoveRedundantRelationsTransformer>(), clone(equivalencePipeline)));
 
     // Partitioning pipeline
-    auto partitionPipeline =
-            mk<ast::transform::PipelineTransformer>(mk<ast::transform::NameUnnamedVariablesTransformer>(),
-                    mk<ast::transform::PartitionBodyLiteralsTransformer>(),
-                    mk<ast::transform::ReplaceSingletonVariablesTransformer>());
+    // Note: ResolveAliasesTransformer runs after NameUnnamedVariablesTransformer and
+    // PartitionBodyLiteralsTransformer because naming `_` can expose unresolved aliases
+    // against normalised generator variables (e.g. `_ = max y : { ... }`) even when
+    // magicPipeline is skipped.
+    auto partitionPipeline = mk<ast::transform::PipelineTransformer>(
+            mk<ast::transform::NameUnnamedVariablesTransformer>(),
+            mk<ast::transform::PartitionBodyLiteralsTransformer>(),
+            mk<ast::transform::ResolveAliasesTransformer>(),
+            mk<ast::transform::ReplaceSingletonVariablesTransformer>());
 
     // Provenance pipeline
     auto provenancePipeline = mk<ast::transform::ConditionalTransformer>(glb.config().has("provenance"),
