@@ -1017,6 +1017,10 @@ void SemanticCheckerImpl::checkInlining() {
         }
     }
 
+    if (inlinedRelations.empty()) {
+        return;
+    }
+
     // Check 1:
     // Let G' be the subgraph of the precedence graph G containing only those nodes
     // which are marked with the inline directive.

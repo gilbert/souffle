@@ -83,7 +83,7 @@ public:
      */
     solution_type analyse(const Clause& clause, error_analyzer_type* errorAnalyzer = nullptr,
             std::ostream* debugOutput = nullptr) {
-        this->errorAnalyzer = errorAnalyzer;
+        this->errorAnalyzer = nullptr;
         collectConstraints(clause);
 
         assignment = constraints.solve();
@@ -96,20 +96,34 @@ public:
         }
 
         if (errorAnalyzer) {
-            std::map<AnalysisVar, typename Problem<AnalysisVar>::unsat_core_type> unsat_cores;
+            bool hasInvalid = false;
             for (const auto& [arg, value] : assignment) {
                 if (!this->valueIsValid(value)) {
-                    auto unsat_core = constraints.extractUnsatCore(arg);
-                    unsat_cores[arg] = unsat_core;
+                    hasInvalid = true;
+                    break;
                 }
             }
-            std::map<AnalysisVar, std::set<const Argument*>> equivalentArguments;
-            visit(clause, [&](const Argument& arg) {
-                errorAnalyzer->addUnsatCore(&arg, unsat_cores[getVar(arg)]);
-                equivalentArguments[getVar(arg)].emplace(&arg);
-            });
-            for (const auto& [_, argSet] : equivalentArguments) {
-                errorAnalyzer->addEquivalentArgumentSet(argSet);
+            if (hasInvalid) {
+                this->errorAnalyzer = errorAnalyzer;
+                constraints = Problem<AnalysisVar>();
+                variables.clear();
+                collectConstraints(clause);
+                assignment = constraints.solve();
+                std::map<AnalysisVar, typename Problem<AnalysisVar>::unsat_core_type> unsat_cores;
+                for (const auto& [arg, value] : assignment) {
+                    if (!this->valueIsValid(value)) {
+                        auto unsat_core = constraints.extractUnsatCore(arg);
+                        unsat_cores[arg] = unsat_core;
+                    }
+                }
+                std::map<AnalysisVar, std::set<const Argument*>> equivalentArguments;
+                visit(clause, [&](const Argument& arg) {
+                    errorAnalyzer->addUnsatCore(&arg, unsat_cores[getVar(arg)]);
+                    equivalentArguments[getVar(arg)].emplace(&arg);
+                });
+                for (const auto& [_, argSet] : equivalentArguments) {
+                    errorAnalyzer->addEquivalentArgumentSet(argSet);
+                }
             }
         }
 
