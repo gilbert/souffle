@@ -41,6 +41,12 @@ public:
         return *condition;
     }
 
+    /** @brief Detach and return condition */
+    Own<Condition> takeCondition() {
+        assert(condition != nullptr && "condition of conditional operation is a null-pointer");
+        return std::move(condition);
+    }
+
     void apply(const NodeMapper& map) override {
         NestedOperation::apply(map);
         condition = map(std::move(condition));

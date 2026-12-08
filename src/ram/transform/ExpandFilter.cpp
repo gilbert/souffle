@@ -33,26 +33,58 @@ namespace ram::transform {
 
 bool ExpandFilterTransformer::expandFilters(Program& program) {
     bool changed = false;
-    forEachQueryMap(program, [&](auto&& go, Own<Node> node) -> Own<Node> {
-        if (const Filter* filter = as<Filter>(node)) {
-            const Condition* condition = &filter->getCondition();
-            VecOwn<Condition> conditionList = toConjunctionList(condition);
-            if (conditionList.size() > 1) {
-                changed = true;
-                VecOwn<Filter> filters;
-                for (auto& cond : conditionList) {
-                    if (filters.empty()) {
-                        filters.emplace_back(mk<Filter>(clone(cond), clone(filter->getOperation())));
-                    } else {
-                        filters.emplace_back(mk<Filter>(clone(cond), std::move(filters.back())));
-                    }
+    forEachQuery(program, [&](Query& query) {
+        bool hasConjFilter = false;
+        for (const Operation* op = &query.getOperation(); op != nullptr;) {
+            if (const auto* f = as<Filter>(op)) {
+                if (isA<Conjunction>(f->getCondition())) {
+                    hasConjFilter = true;
+                    break;
                 }
-                node = std::move(filters.back());
+            }
+            if (const auto* nested = as<NestedOperation>(op)) {
+                op = &nested->getOperation();
+            } else {
+                op = nullptr;
+            }
+        }
+        if (!hasConjFilter) {
+            return;
+        }
+
+        // Unlink chain, expand Conjunction Filters in place with zero subtree cloning
+        std::vector<Own<Operation>> chain;
+        {
+            Own<Operation> cur = query.takeOperation();
+            while (cur != nullptr) {
+                Own<Operation> next;
+                if (auto* nested = as<NestedOperation>(cur.get())) {
+                    next = nested->takeOperation();
+                }
+                chain.push_back(std::move(cur));
+                cur = std::move(next);
             }
         }
 
-        node->apply(go);
-        return node;
+        Own<Operation> rebuilt;
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+            Own<Operation>& op = *it;
+            if (auto* f = as<Filter>(op.get())) {
+                if (isA<Conjunction>(f->getCondition())) {
+                    changed = true;
+                    VecOwn<Condition> conditionList = toConjunctionList(&f->getCondition());
+                    for (auto& cond : conditionList) {
+                        rebuilt = mk<Filter>(std::move(cond), std::move(rebuilt));
+                    }
+                    continue;
+                }
+            }
+            if (auto* nested = as<NestedOperation>(op.get())) {
+                nested->setOperation(std::move(rebuilt));
+            }
+            rebuilt = std::move(op);
+        }
+        query.setOperation(std::move(rebuilt));
     });
     return changed;
 }

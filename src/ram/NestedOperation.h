@@ -53,6 +53,17 @@ public:
         return *nestedOperation;
     }
 
+    /** @brief Detach and return nested operation */
+    Own<Operation> takeOperation() {
+        return std::move(nestedOperation);
+    }
+
+    /** @brief Replace nested operation */
+    void setOperation(Own<Operation> op) {
+        assert(op != nullptr);
+        nestedOperation = std::move(op);
+    }
+
     /** @brief Get profile text */
     const std::string& getProfileText() const {
         return profileText;

@@ -37,8 +37,25 @@ bool HoistAggregateTransformer::hoistAggregate(Program& program) {
     // can be hoisted and (2) insert it at the outermost level.
     // We assume all Operations are renumbered for this transformation.
 
+    auto hasAggregate = [](const Query& query) {
+        for (const Operation* op = &query.getOperation(); op != nullptr;) {
+            if (as<AbstractAggregate, AllowCrossCast>(op) != nullptr) {
+                return true;
+            }
+            if (const auto* nested = as<NestedOperation>(op)) {
+                op = &nested->getOperation();
+            } else {
+                op = nullptr;
+            }
+        }
+        return false;
+    };
+
     // Hoist a single aggregate to an outer scope that is data-independent.
     forEachQuery(program, [&](Query& query) {
+        if (!hasAggregate(query)) {
+            return;
+        }
         Own<NestedOperation> newAgg;
         bool priorTupleOp = false;
         query.apply(nodeMapper<Node>([&](auto&& go, Own<Node> node) -> Own<Node> {
@@ -68,6 +85,9 @@ bool HoistAggregateTransformer::hoistAggregate(Program& program) {
 
     // hoist a single aggregate to an outer scope that is data-dependent on a prior operation.
     forEachQuery(program, [&](Query& query) {
+        if (!hasAggregate(query)) {
+            return;
+        }
         std::optional<std::size_t> newLevel;
         Own<NestedOperation> newAgg;
         std::optional<std::size_t> priorOpLevel;

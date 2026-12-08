@@ -14,6 +14,8 @@
 
 #include "ram/transform/ReorderConditions.h"
 #include "ram/Condition.h"
+#include "ram/Conjunction.h"
+#include "ram/Negation.h"
 #include "ram/Node.h"
 #include "ram/Operation.h"
 #include "ram/Program.h"
@@ -35,22 +37,76 @@ bool ReorderConditionsTransformer::transform(TranslationUnit& tu) {
 
     bool changed = false;
     forEachQueryMap(tu.getProgram(), [&](auto&& go, Own<Node> node) -> Own<Node> {
-        if (const Condition* condition = as<Condition>(node)) {
-            VecOwn<Condition> sortedConds;
-            VecOwn<Condition> condList = toConjunctionList(condition);
-            for (auto& cond : condList) {
-                sortedConds.emplace_back(cond->cloning());
+        if (const Conjunction* conj = as<Conjunction>(node)) {
+            // Collect conjunctive terms in left-to-right DFS evaluation order.
+            std::vector<const Condition*> terms;
+            bool isLeftAssoc = true;
+            bool hasNegation = false;
+            {
+                std::vector<const Condition*> stack;
+                stack.push_back(conj);
+                while (!stack.empty()) {
+                    const Condition* cur = stack.back();
+                    stack.pop_back();
+                    if (const auto* c = as<Conjunction>(cur)) {
+                        if (isA<Conjunction>(&c->getRHS())) {
+                            isLeftAssoc = false;
+                        }
+                        stack.push_back(&c->getRHS());
+                        stack.push_back(&c->getLHS());
+                    } else {
+                        if (isA<Negation>(cur)) {
+                            hasNegation = true;
+                        }
+                        terms.push_back(cur);
+                    }
+                }
             }
-            std::stable_sort(sortedConds.begin(), sortedConds.end(),
-                    [&](const Own<Condition>& a, const Own<Condition>& b) {
-                        return rca.getComplexity(a.get()) < rca.getComplexity(b.get());
-                    });
-            auto sorted_node = toCondition(sortedConds);
 
-            if (sorted_node != node) {
-                changed = true;
-                node = std::move(sorted_node);
+            std::vector<std::pair<int, const Condition*>> scored;
+            scored.reserve(terms.size());
+            bool alreadySorted = true;
+            int prev = 0;
+            for (std::size_t i = 0; i < terms.size(); ++i) {
+                int c = rca.getComplexity(terms[i]);
+                if (i > 0 && c < prev) {
+                    alreadySorted = false;
+                }
+                prev = c;
+                scored.emplace_back(c, terms[i]);
             }
+
+            if (!alreadySorted || !isLeftAssoc) {
+                std::stable_sort(scored.begin(), scored.end(),
+                        [](const auto& a, const auto& b) { return a.first < b.first; });
+                Own<Condition> result;
+                for (const auto& [_, term] : scored) {
+                    if (result == nullptr) {
+                        result = clone(term);
+                    } else {
+                        result = mk<Conjunction>(std::move(result), clone(term));
+                    }
+                }
+                changed = true;
+                node = std::move(result);
+            }
+
+            // Recurse into any Negation leaves inside this Conjunction without re-entering
+            // the sub-Conjunction spine already flattened and ordered above.
+            if (hasNegation) {
+                node->apply(nodeMapper<Node>([&](auto&& walk, Own<Node> n) -> Own<Node> {
+                    if (isA<Conjunction>(n)) {
+                        n->apply(walk);
+                    } else if (isA<Negation>(n)) {
+                        n->apply(go);
+                    }
+                    return n;
+                }));
+            }
+            return node;
+        }
+        if (isA<Expression>(node)) {
+            return node;
         }
 
         node->apply(go);

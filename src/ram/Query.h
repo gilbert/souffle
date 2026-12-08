@@ -54,6 +54,17 @@ public:
         return *operation;
     }
 
+    /** @brief Detach and return RAM operation */
+    Own<Operation> takeOperation() {
+        return std::move(operation);
+    }
+
+    /** @brief Replace RAM operation */
+    void setOperation(Own<Operation> op) {
+        assert(op != nullptr);
+        operation = std::move(op);
+    }
+
     Query* cloning() const override {
         return new Query(clone(operation));
     }
