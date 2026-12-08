@@ -96,44 +96,36 @@ void NormalisedClause::addClauseBodyLiteral(const std::string& scopeID, const Li
 
 std::string NormalisedClause::normaliseArgument(const Argument* arg) {
     if (auto* stringCst = as<StringConstant>(arg)) {
-        std::stringstream name;
-        name << "@min:cst:str" << *stringCst;
-        constants.insert(name.str());
-        return name.str();
+        std::string name = "@min:cst:str\"" + stringCst->getConstant() + "\"";
+        constants.insert(name);
+        return name;
     } else if (auto* numericCst = as<NumericConstant>(arg)) {
-        std::stringstream name;
-        name << "@min:cst:num:" << *numericCst;
-        constants.insert(name.str());
-        return name.str();
+        std::string name = "@min:cst:num:" + numericCst->getConstant();
+        constants.insert(name);
+        return name;
     } else if (isA<NilConstant>(arg)) {
         constants.insert("@min:cst:nil");
         return "@min:cst:nil";
     } else if (auto* var = as<ast::Variable>(arg)) {
-        auto name = var->getName();
+        const auto& name = var->getName();
         variables.insert(name);
         return name;
     } else if (as<UnnamedVariable>(arg)) {
         static std::size_t countUnnamed = 0;
-        std::stringstream name;
-        name << "@min:unnamed:" << countUnnamed++;
-        variables.insert(name.str());
-        return name.str();
+        std::string name = "@min:unnamed:" + std::to_string(countUnnamed++);
+        variables.insert(name);
+        return name;
     } else if (auto* aggr = as<Aggregator>(arg)) {
         // Set the scope to uniquely identify the aggregator
-        std::stringstream scopeID;
-        scopeID << "@min:scope:" << ++aggrScopeCount;
-        variables.insert(scopeID.str());
+        std::string scopeID = "@min:scope:" + std::to_string(++aggrScopeCount);
+        variables.insert(scopeID);
 
         // Set the type signature of this aggregator
-        std::stringstream aggrTypeSignature;
-        aggrTypeSignature << "@min:aggrtype";
+        std::string aggrTypeSignature = "@min:aggrtype:" + aggr->getBaseOperatorName();
         std::vector<std::string> aggrTypeSignatureComponents;
 
-        // - the operator is fixed and cannot be changed
-        aggrTypeSignature << ":" << aggr->getBaseOperatorName();
-
         // - the scope can be remapped as a variable
-        aggrTypeSignatureComponents.push_back(scopeID.str());
+        aggrTypeSignatureComponents.push_back(scopeID);
 
         // - the normalised target expression can be remapped as a variable
         if (aggr->getTargetExpression() != nullptr) {
@@ -143,15 +135,15 @@ std::string NormalisedClause::normaliseArgument(const Argument* arg) {
 
         // Type signature is its own special atom
         clauseElements.push_back(
-                {QualifiedName::fromString(aggrTypeSignature.str()), aggrTypeSignatureComponents});
+                {QualifiedName::fromString(aggrTypeSignature), std::move(aggrTypeSignatureComponents)});
 
         // Add each contained normalised clause literal, tying it with the new scope ID
         for (const auto* literal : aggr->getBodyLiterals()) {
-            addClauseBodyLiteral(scopeID.str(), literal);
+            addClauseBodyLiteral(scopeID, literal);
         }
 
         // Aggregator identified by the scope ID
-        return scopeID.str();
+        return scopeID;
     } else {
         fullyNormalised = false;
         return "@min:unhandled:arg";

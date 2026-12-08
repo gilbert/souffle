@@ -316,23 +316,53 @@ bool MinimiseProgramTransformer::reduceSingletonRelations(TranslationUnit& trans
     // Keep track of canonical relation name for each redundant clause
     UnorderedQualifiedNameMap<QualifiedName> canonicalName;
 
-    // Check pairwise equivalence of each singleton relation
-    for (std::size_t i = 0; i < singletonRelationClauses.size(); i++) {
-        const auto* first = singletonRelationClauses[i];
-        // an earlier clause may have been found to be bijective with this one. no need to reprocess it.
-        if (contains(canonicalName, ast::getName(*first))) continue;
+    // Bucket singleton clauses by structural invariants required for bijective equivalence,
+    // avoiding O(N^2) pairwise checks across unrelated singleton relations.
+    using BucketKey = std::tuple<std::size_t, std::size_t, std::size_t, std::vector<uint32_t>>;
+    std::map<BucketKey, std::vector<Clause*>> buckets;
+    for (Clause* cl : singletonRelationClauses) {
+        const auto& norm = normalisations.getNormalisation(cl);
+        if (!norm.isFullyNormalised()) {
+            continue;
+        }
+        const auto& els = norm.getElements();
+        std::vector<uint32_t> elementNames;
+        elementNames.reserve(els.size());
+        for (std::size_t k = 0; k < els.size(); ++k) {
+            elementNames.push_back(els[k].name.getIndex());
+        }
+        std::sort(elementNames.begin(), elementNames.end());
+        BucketKey key{els.size(), els[0].params.size(), norm.getVariables().size(), std::move(elementNames)};
+        buckets[std::move(key)].push_back(cl);
+    }
 
-        for (std::size_t j = i + 1; j < singletonRelationClauses.size(); j++) {
-            const auto* second = singletonRelationClauses[j];
+    // Check pairwise equivalence only within each bucket
+    for (const auto& [_, bucket] : buckets) {
+        if (bucket.size() < 2) {
+            continue;
+        }
+        for (std::size_t i = 0; i < bucket.size(); i++) {
+            const auto* first = bucket[i];
+            // an earlier clause may have been found to be bijective with this one. no need to reprocess it.
+            if (contains(canonicalName, ast::getName(*first))) continue;
 
-            // Note: Bijective-equivalence check does not care about the head relation name
             const auto& normedFirst = normalisations.getNormalisation(first);
-            const auto& normedSecond = normalisations.getNormalisation(second);
-            if (areBijectivelyEquivalent(normedFirst, normedSecond) &&
-                    areEquivalentRelations(program.getRelation(*first), program.getRelation(*second))) {
-                canonicalName.insert({ast::getName(*second), ast::getName(*first)});
+            const auto* firstRel = program.getRelation(*first);
+            for (std::size_t j = i + 1; j < bucket.size(); j++) {
+                const auto* second = bucket[j];
+
+                // Note: Bijective-equivalence check does not care about the head relation name
+                const auto& normedSecond = normalisations.getNormalisation(second);
+                if (areBijectivelyEquivalent(normedFirst, normedSecond) &&
+                        areEquivalentRelations(firstRel, program.getRelation(*second))) {
+                    canonicalName.insert({ast::getName(*second), ast::getName(*first)});
+                }
             }
         }
+    }
+
+    if (canonicalName.empty()) {
+        return false;
     }
 
     // Remove redundant relation definitions
