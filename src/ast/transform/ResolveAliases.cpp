@@ -78,6 +78,10 @@ public:
 
     ~Substitution() = default;
 
+    bool empty() const {
+        return varToTerm.empty();
+    }
+
     /**
      * Applies this substitution to the given argument and returns a pointer
      * to the modified argument.
@@ -300,8 +304,6 @@ void findBaseGroundedVariables(const std::vector<Literal*>& lits, std::set<std::
 
 void resolveLocalAliases(std::set<std::string> baseGroundedVariables, std::vector<Literal*> lits,
         std::set<std::string> skipVariables, Substitution& substitution) {
-    findBaseGroundedVariables(lits, baseGroundedVariables);
-
     // I) extract equations from the literals
     std::vector<Equation> equations;
     for (const Literal* lit : lits) {
@@ -311,6 +313,11 @@ void resolveLocalAliases(std::set<std::string> baseGroundedVariables, std::vecto
             }
         }
     }
+    if (equations.empty()) {
+        return;
+    }
+
+    findBaseGroundedVariables(lits, baseGroundedVariables);
 
     // Find and apply mappings until fixpoint when all remaining equalities are postponed.
     //
@@ -465,6 +472,9 @@ Own<Clause> ResolveAliasesTransformer::resolveAliases(const Clause& clause) {
     });
 
     // compute resulting clause
+    if (substitution.empty()) {
+        return clone(clause);
+    }
     return substitution(clone(clause));
 }
 
@@ -489,6 +499,58 @@ Own<Clause> ResolveAliasesTransformer::removeTrivialEquality(const Clause& claus
     // done
     return res;
 }
+
+namespace {
+
+bool hasTrivialEquality(const Clause& clause) {
+    for (const Literal* literal : clause.getBodyLiterals()) {
+        if (const auto* constraint = as<BinaryConstraint>(literal)) {
+            if (isEqConstraint(constraint->getBaseOperator()) &&
+                    *constraint->getLHS() == *constraint->getRHS()) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool hasComplexTermsInAtoms(const Clause& clause, bool hasRecordOrBranch) {
+    for (const Literal* lit : clause.getBodyLiterals()) {
+        const auto* atom = as<Atom>(lit);
+        if (atom == nullptr) continue;
+        for (const Argument* arg : atom->getArguments()) {
+            if (isA<Functor>(arg) || isA<TypeCast>(arg)) {
+                return true;
+            }
+        }
+        if (hasRecordOrBranch) {
+            bool found = false;
+            visit(*atom, [&](const RecordInit& rec) {
+                if (found) return;
+                for (const Argument* arg : rec.getArguments()) {
+                    if (isA<Functor>(arg)) {
+                        found = true;
+                        return;
+                    }
+                }
+            });
+            if (found) return true;
+            visit(*atom, [&](const BranchInit& adt) {
+                if (found) return;
+                for (const Argument* arg : adt.getArguments()) {
+                    if (isA<Functor>(arg)) {
+                        found = true;
+                        return;
+                    }
+                }
+            });
+            if (found) return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
 
 Own<Clause> ResolveAliasesTransformer::removeComplexTermsInAtoms(const Clause& clause) {
     Own<Clause> res(clone(clause));
@@ -608,11 +670,16 @@ bool ResolveAliasesTransformer::transform(TranslationUnit& translationUnit) {
         }
     });
 
+    const bool hasRecordOrBranch = visitExists(program, [](const RecordInit&) { return true; }) ||
+                                   visitExists(program, [](const BranchInit&) { return true; });
+
     // clean all clauses
     for (Clause* const clause : clauses) {
         // Name unnamed variables in record and branch inits (souffle-lang/souffle#2482)
         // This is fine as long as this transformer runs after the semantics checker
-        changed |= nameUnnamedInit(*clause);
+        if (hasRecordOrBranch) {
+            changed |= nameUnnamedInit(*clause);
+        }
 
         // Repeat resolution until fixpoint.
         //
@@ -624,27 +691,45 @@ bool ResolveAliasesTransformer::transform(TranslationUnit& translationUnit) {
         while (true) {
             Clause* init = modified ? modified.get() : clause;
 
-            // get rid of aliases
-            Own<Clause> noAlias = resolveAliases(*init);
+            // Compute substitution without cloning the clause unless needed
+            Substitution substitution;
+            {
+                std::set<std::string> baseGroundedVariables;
+                resolveLocalAliases(baseGroundedVariables, init->getBodyLiterals(), {}, substitution);
+                visit(*init, [&init, &baseGroundedVariables, &substitution](const Aggregator& agg) {
+                    std::set<std::string> skipVariables = analysis::getVariablesOutsideAggregate(*init, agg);
+                    resolveLocalAliases(
+                            baseGroundedVariables, agg.getBodyLiterals(), skipVariables, substitution);
+                });
+            }
 
-            // clean up equalities
-            Own<Clause> cleaned = removeTrivialEquality(*noAlias);
+            Own<Clause> current;
+            if (!substitution.empty()) {
+                current = substitution(clone(*init));
+            }
+            const Clause* curPtr = current ? current.get() : init;
 
-            // restore simple terms in atoms
-            Own<Clause> normalised = removeComplexTermsInAtoms(*cleaned);
+            if (hasTrivialEquality(*curPtr)) {
+                current = removeTrivialEquality(*curPtr);
+                curPtr = current.get();
+            }
 
-            if (*normalised == *init) {
+            if (hasComplexTermsInAtoms(*curPtr, hasRecordOrBranch)) {
+                current = removeComplexTermsInAtoms(*curPtr);
+            }
+
+            if (!current || *current == *init) {
                 // reached fixpoint
                 if (modified) {
                     // original clause modified
                     changed = true;
                     program.removeClause(*clause);
-                    program.addClause(std::move(normalised));
+                    program.addClause(std::move(modified));
                 }
                 break;
             }
 
-            modified = std::move(normalised);
+            modified = std::move(current);
         };
     }
 

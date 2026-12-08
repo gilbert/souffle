@@ -72,6 +72,10 @@ bool ReplaceSingletonVariablesTransformer::transform(TranslationUnit& translatio
                 }
             });
 
+            if (vars.size() == nonsingletons.size()) {
+                continue;
+            }
+
             std::set<std::string> ignoredVars;
 
             // Don't unname singleton variables occurring in records, ADTs, or constraints.
@@ -93,9 +97,11 @@ bool ReplaceSingletonVariablesTransformer::transform(TranslationUnit& translatio
                 }
             }
 
-            // Replace the singletons found with underscores
-            replaceSingletons update(singletons);
-            clause->apply(update);
+            if (!singletons.empty()) {
+                // Replace the singletons found with underscores
+                replaceSingletons update(singletons);
+                clause->apply(update);
+            }
         }
     }
 
