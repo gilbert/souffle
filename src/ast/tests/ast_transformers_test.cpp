@@ -16,6 +16,7 @@
 
 #include "tests/test.h"
 
+#include "MainDriver.h"
 #include "ast/Clause.h"
 #include "ast/Node.h"
 #include "ast/Program.h"
@@ -23,13 +24,22 @@
 #include "ast/Relation.h"
 #include "ast/TranslationUnit.h"
 #include "ast/analysis/ClauseNormalisation.h"
+#include "ast/analysis/typesystem/Type.h"
 #include "ast/transform/MagicSet.h"
+#include "ast/transform/MaterializeAggregationQueries.h"
 #include "ast/transform/MinimiseProgram.h"
 #include "ast/transform/RemoveRedundantRelations.h"
 #include "ast/transform/RemoveRelationCopies.h"
+#include "ast/transform/ReplaceSingletonVariables.h"
 #include "ast/transform/ResolveAliases.h"
+#include "ast/transform/SemanticChecker.h"
+#include "ast/transform/SimplifyAggregateTargetExpression.h"
+#include "ast/transform/SubsumptionQualifier.h"
 #include "ast/utility/Utils.h"
+#include "interpreter/Engine.h"
+#include "interpreter/ProgInterface.h"
 #include "parser/ParserDriver.h"
+#include "ram/TranslationUnit.h"
 #include "reports/DebugReport.h"
 #include "reports/ErrorReport.h"
 #include "souffle/utility/ContainerUtil.h"
@@ -796,5 +806,348 @@ TEST(Transformers, MagicSetComprehensive) {
                             "BaseOne(X)."}},
     });
     checkRelMapEq(finalProgram, mappifyRelations(program));
+}
+
+TEST(Transformers, PipelineUnnamedAggregateConnectedAndDisconnected) {
+    // Regression test for Bug #1: when magicPipeline is skipped, partitionPipeline must still
+    // run ResolveAliases after NameUnnamedVariables / PartitionBodyLiterals so `_ = max ...`
+    // resolves `+underscore_0 = @generator_0` for both connected and disconnected rules.
+    Global glb;
+    glb.config().set("jobs", "1");
+    ErrorReport errorReport;
+    DebugReport debugReport(glb);
+    Own<TranslationUnit> tu = ParserDriver::parseTranslationUnit(glb,
+            R"(
+                .decl B(x: number)
+                .decl C(x: number, y: number)
+                .decl D(x: number, y: number)
+                .decl F(x: number)
+                .decl G(x: number, y: number)
+
+                B(1). B(2).
+                C(1, 10). C(1, 20).
+                D(3, 4). D(1, 2).
+
+                // Connected rule with unnamed aggregate witness
+                F(x) :- B(x), _ = max y : { C(x, y) }.
+                // Disconnected rule partitioned by PartitionBodyLiterals
+                G(x, y) :- D(x, y), _ = min a + b : { D(a, b) }.
+
+                .output F(IO=file, filename="/dev/null")
+                .output G(IO=file, filename="/dev/null")
+            )",
+            errorReport, debugReport);
+
+    auto pipeline = astTransformationPipeline(glb);
+    pipeline->apply(*tu);
+    EXPECT_EQ(0u, errorReport.getNumErrors());
+
+    auto ramTU = getUnitTranslator(glb)->translateUnit(*tu);
+    ramTransformerSequence(glb)->apply(*ramTU);
+
+    interpreter::Engine engine(*ramTU, 1);
+    engine.executeMain();
+
+    interpreter::ProgInterface iface(engine);
+    auto* relF = iface.getRelation("F");
+    EXPECT_TRUE(relF != nullptr);
+    std::set<RamSigned> fVals;
+    for (auto& tup : *relF) {
+        RamSigned x = 0;
+        tup >> x;
+        fVals.insert(x);
+    }
+    EXPECT_EQ(std::set<RamSigned>({1}), fVals);
+
+    auto* relG = iface.getRelation("G");
+    EXPECT_TRUE(relG != nullptr);
+    EXPECT_EQ(2u, relG->size());
+}
+
+TEST(Transformers, PipelineMagicQualifierAndMetaDelegation) {
+    // Verify IfMagicPipeline activates on `.decl ... magic` even without `--magic-transform`,
+    // and supports disableTransformers() propagating into nested transformers.
+    const char* src = R"(
+        .decl Edge(x: number, y: number)
+        .decl Reach(x: number, y: number) magic
+        .decl Out(y: number)
+
+        Edge(1, 2). Edge(2, 3).
+        Reach(x, y) :- Edge(x, y).
+        Reach(x, z) :- Reach(x, y), Edge(y, z).
+        Out(y) :- Reach(1, y).
+        .output Out(IO=file, filename="/dev/null")
+    )";
+
+    auto hasMagicRelation = [](const Program& prog) {
+        for (const Relation* rel : prog.getRelations()) {
+            if (rel->getQualifiedName().toString().find("@magic") != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // Active without `--magic-transform` because `Reach` has the `magic` qualifier.
+    {
+        Global glb;
+        glb.config().set("jobs", "1");
+        ErrorReport errorReport;
+        DebugReport debugReport(glb);
+        Own<TranslationUnit> tu = ParserDriver::parseTranslationUnit(glb, src, errorReport, debugReport);
+
+        auto pipeline = astTransformationPipeline(glb);
+        pipeline->apply(*tu);
+        EXPECT_EQ(0u, errorReport.getNumErrors());
+        EXPECT_TRUE(hasMagicRelation(tu->getProgram()));
+    }
+
+    // Disabling MagicSetCoreTransformer must propagate through IfMagicPipeline -> MagicSetTransformer.
+    {
+        Global glb;
+        glb.config().set("jobs", "1");
+        ErrorReport errorReport;
+        DebugReport debugReport(glb);
+        Own<TranslationUnit> tu = ParserDriver::parseTranslationUnit(glb, src, errorReport, debugReport);
+
+        auto pipeline = astTransformationPipeline(glb);
+        pipeline->disableTransformers({"MagicSetCoreTransformer"});
+        pipeline->apply(*tu);
+        EXPECT_EQ(0u, errorReport.getNumErrors());
+        EXPECT_FALSE(hasMagicRelation(tu->getProgram()));
+    }
+}
+
+TEST(Transformers, SubsumptionQualifierAndSemanticChecker) {
+    // Program with one subsumptive relation, one plain relation, and one unused btree_delete relation.
+    {
+        Global glb;
+        ErrorReport errorReport;
+        DebugReport debugReport(glb);
+        Own<TranslationUnit> tu = ParserDriver::parseTranslationUnit(glb,
+                R"(
+                    .decl Sub(x: number)
+                    .decl Plain(x: number)
+                    .decl UnusedDel(x: number) btree_delete
+
+                    Sub(1).
+                    Sub(x) <= Sub(y) :- x <= y.
+                    Plain(1).
+                    UnusedDel(1).
+                )",
+                errorReport, debugReport);
+
+        EXPECT_TRUE(mk<SubsumptionQualifierTransformer>()->apply(*tu));
+        EXPECT_EQ(RelationRepresentation::BTREE_DELETE,
+                tu->getProgram().getRelation(qn("Sub"))->getRepresentation());
+        EXPECT_EQ(RelationRepresentation::DEFAULT,
+                tu->getProgram().getRelation(qn("Plain"))->getRepresentation());
+
+        mk<SemanticChecker>()->apply(*tu);
+        EXPECT_EQ(0u, errorReport.getNumErrors());
+        // UnusedDel has btree_delete with no subsumptive rule -> should emit a warning.
+        EXPECT_TRUE(errorReport.getNumWarnings() > 0u);
+    }
+
+    // Fast path: zero subsumptive clauses -> SubsumptionQualifierTransformer returns false.
+    {
+        Global glb;
+        ErrorReport errorReport;
+        DebugReport debugReport(glb);
+        Own<TranslationUnit> tu = ParserDriver::parseTranslationUnit(glb,
+                R"(
+                    .decl A(x: number)
+                    .decl B(x: number)
+                    A(1).
+                    B(x) :- A(x).
+                )",
+                errorReport, debugReport);
+
+        EXPECT_FALSE(mk<SubsumptionQualifierTransformer>()->apply(*tu));
+    }
+}
+
+TEST(Transformers, TypeAnalysisErrorAnalyzerAndMaterializeAggregates) {
+    // Clause mixing valid polymorphic operations with a type error must still trigger
+    // ErrorAnalyzer slow path and report invalid argument types.
+    {
+        Global glb;
+        ErrorReport errorReport;
+        DebugReport debugReport(glb);
+        Own<TranslationUnit> tu = ParserDriver::parseTranslationUnit(glb,
+                R"(
+                    .decl Num(x: number)
+                    .decl Sym(s: symbol)
+                    .decl Bad(x: number)
+
+                    Bad(x + 1) :- Num(x), Sym(s), x = s.
+                )",
+                errorReport, debugReport);
+
+        const auto& typeAnalysis = tu->getAnalysis<TypeAnalysis>();
+        const Clause* badClause = tu->getProgram().getClauses(qn("Bad"))[0];
+        bool hasInvalidArg = false;
+        visit(*badClause, [&](const Argument& arg) {
+            if (!typeAnalysis.hasValidTypeInfo(arg)) {
+                hasInvalidArg = true;
+            }
+        });
+        EXPECT_TRUE(hasInvalidArg);
+        EXPECT_TRUE(typeAnalysis.errorAnalyzer != nullptr);
+    }
+
+    // MaterializeAggregationQueries uses TypeAnalysis::analyseClauseTypes per clause;
+    // verify polymorphic numeric constants/functors inside a materialized aggregate get exact types.
+    {
+        Global glb;
+        ErrorReport errorReport;
+        DebugReport debugReport(glb);
+        Own<TranslationUnit> tu = ParserDriver::parseTranslationUnit(glb,
+                R"(
+                    .decl A(x: number)
+                    .decl B(x: number, y: number)
+                    .decl C(y: number)
+                    .decl R(x: number, s: number)
+
+                    R(x, s) :- A(x), s = sum y + 1 : { B(x, y), C(y) }.
+                )",
+                errorReport, debugReport);
+
+        EXPECT_TRUE(mk<SimplifyAggregateTargetExpressionTransformer>()->apply(*tu));
+
+        // Differential check: per-clause analyseClauseTypes must match full-program analyseTypes.
+        const Clause* rClause = tu->getProgram().getClauses(qn("R"))[0];
+        auto perClause = TypeAnalysis::analyseClauseTypes(*tu, *rClause);
+        auto fullProg = TypeAnalysis::analyseTypes(*tu, *rClause);
+        EXPECT_EQ(fullProg, perClause);
+
+        EXPECT_TRUE(mk<MaterializeAggregationQueriesTransformer>()->apply(*tu));
+        EXPECT_EQ(0u, errorReport.getNumErrors());
+
+        const auto& typeEnv = tu->getAnalysis<TypeEnvironmentAnalysis>().getTypeEnvironment();
+        bool foundAggRel = false;
+        for (const Relation* rel : tu->getProgram().getRelations()) {
+            if (rel->getQualifiedName().toString().find("__agg_subclause") != std::string::npos) {
+                foundAggRel = true;
+                EXPECT_FALSE(rel->getAttributes().empty());
+                for (const auto* attr : rel->getAttributes()) {
+                    EXPECT_TRUE(isOfKind(typeEnv.getType(attr->getTypeName()), TypeAttribute::Signed));
+                }
+            }
+        }
+        EXPECT_TRUE(foundAggRel);
+    }
+}
+
+TEST(Transformers, ResolveAliasesAndReplaceSingletonsFastPaths) {
+    // Fast path: unchanged clause with no equalities/records/functors returns false.
+    {
+        Global glb;
+        ErrorReport errorReport;
+        DebugReport debugReport(glb);
+        Own<TranslationUnit> tu = ParserDriver::parseTranslationUnit(glb,
+                R"(
+                    .decl A(x: number, y: number)
+                    .decl B(x: number, y: number)
+                    B(x, y) :- A(x, y).
+                )",
+                errorReport, debugReport);
+
+        EXPECT_FALSE(mk<ResolveAliasesTransformer>()->apply(*tu));
+        EXPECT_FALSE(mk<ReplaceSingletonVariablesTransformer>()->apply(*tu));
+    }
+
+    // Complex path: unnamed variable inside RecordInit, trivial equality, and functor in atom.
+    {
+        Global glb;
+        ErrorReport errorReport;
+        DebugReport debugReport(glb);
+        Own<TranslationUnit> tu = ParserDriver::parseTranslationUnit(glb,
+                R"(
+                    .type Pair = [a: number, b: number]
+                    .decl P(p: Pair)
+                    .decl Q(x: number)
+                    .decl Out(x: number)
+
+                    Out(x) :- P([x, _]), Q(x + 1), x = x.
+                )",
+                errorReport, debugReport);
+
+        EXPECT_TRUE(mk<ResolveAliasesTransformer>()->apply(*tu));
+        const std::string res = toString(*tu->getProgram().getClauses(qn("Out"))[0]);
+        // Trivial `x = x` removed, functor `x + 1` hoisted out of Q(...), and `_` in record named.
+        EXPECT_EQ(std::string::npos, res.find("x = x"));
+        EXPECT_NE(std::string::npos, res.find("_tmp_"));
+        EXPECT_NE(std::string::npos, res.find("_<unnamed_"));
+    }
+
+    // ReplaceSingletonVariables replaces atom singleton with `_` while preserving constraint/record singletons.
+    {
+        Global glb;
+        ErrorReport errorReport;
+        DebugReport debugReport(glb);
+        Own<TranslationUnit> tu = ParserDriver::parseTranslationUnit(glb,
+                R"(
+                    .type Pair = [a: number, b: number]
+                    .decl A(x: number, y: number)
+                    .decl P(p: Pair)
+                    .decl Out(x: number)
+
+                    Out(x) :- A(x, dropMe), P([x, keepRec]), keepCst = 1.
+                )",
+                errorReport, debugReport);
+
+        EXPECT_TRUE(mk<ReplaceSingletonVariablesTransformer>()->apply(*tu));
+        const std::string res = toString(*tu->getProgram().getClauses(qn("Out"))[0]);
+        EXPECT_EQ(std::string::npos, res.find("dropMe"));
+        EXPECT_NE(std::string::npos, res.find("keepRec"));
+        EXPECT_NE(std::string::npos, res.find("keepCst"));
+    }
+}
+
+TEST(Transformers, MinimiseProgramSingletonBucketing) {
+    Global glb;
+    ErrorReport errorReport;
+    DebugReport debugReport(glb);
+    Own<TranslationUnit> tu = ParserDriver::parseTranslationUnit(glb,
+            R"(
+                .decl A(x: number, s: symbol)
+                .decl B(x: number)
+                .decl S1(x: number)
+                .decl S2(y: number)
+                .decl S3(z: number)
+                .decl H1(c: number)
+                .decl H2(c: number)
+                .decl Out(x: number, c: number)
+
+                // S1 and S2 are bijectively equivalent (different var names & body literal order,
+                // using both string and numeric constants).
+                S1(x) :- A(x, "hi"), B(x), x != 5.
+                S2(y) :- B(y), y != 5, A(y, "hi").
+
+                // S3 shares the same body relations/arity/var count, but differs in string constant.
+                S3(z) :- A(z, "bye"), B(z), z != 5.
+
+                // H1 and H2 have head aggregators (where NormalisedClause puts @min:aggrtype at index 0
+                // before @min:head) and are bijectively equivalent.
+                H1(count : { A(x, "k"), B(x) }) :- B(1).
+                H2(count : { B(y), A(y, "k") }) :- B(1).
+
+                Out(x, c) :- S1(x), S2(x), S3(x), H1(c), H2(c).
+                .output Out
+            )",
+            errorReport, debugReport);
+
+    EXPECT_TRUE(mk<MinimiseProgramTransformer>()->apply(*tu));
+    Program& prog = tu->getProgram();
+
+    // S2 should be merged into S1; S3 must remain distinct.
+    EXPECT_TRUE(prog.getRelation(qn("S1")) != nullptr);
+    EXPECT_TRUE(prog.getRelation(qn("S2")) == nullptr);
+    EXPECT_TRUE(prog.getRelation(qn("S3")) != nullptr);
+
+    // H2 should be merged into H1 (Bug #5 regression test for head aggregators).
+    EXPECT_TRUE(prog.getRelation(qn("H1")) != nullptr);
+    EXPECT_TRUE(prog.getRelation(qn("H2")) == nullptr);
 }
 }  // namespace souffle::ast::transform::test
