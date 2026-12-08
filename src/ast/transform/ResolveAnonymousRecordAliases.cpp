@@ -27,6 +27,7 @@
 #include "ast/analysis/Ground.h"
 #include "ast/analysis/typesystem/Type.h"
 #include "ast/analysis/typesystem/TypeSystem.h"
+#include "ast/utility/Visitor.h"
 #include "souffle/BinaryConstraintOps.h"
 #include "souffle/utility/MiscUtil.h"
 #include <map>
@@ -156,7 +157,13 @@ bool ResolveAnonymousRecordAliasesTransformer::replaceUnnamedVariable(Clause& cl
 bool ResolveAnonymousRecordAliasesTransformer::transform(TranslationUnit& translationUnit) {
     bool changed = false;
     Program& program = translationUnit.getProgram();
+    if (!visitExists(program, [](const RecordInit&) { return true; })) {
+        return false;
+    }
     for (auto* clause : program.getClauses()) {
+        if (!visitExists(*clause, [](const RecordInit&) { return true; })) {
+            continue;
+        }
         changed |= replaceNamedVariables(translationUnit, *clause);
         changed |= replaceUnnamedVariable(*clause);
     }

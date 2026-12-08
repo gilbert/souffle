@@ -37,11 +37,22 @@
 namespace souffle::ast::transform {
 
 bool ExecutionPlanChecker::transform(TranslationUnit& translationUnit) {
+    Program& program = translationUnit.getProgram();
+    bool hasAnyPlan = false;
+    for (const auto* clause : program.getClauses()) {
+        if (clause->getExecutionPlan() != nullptr) {
+            hasAnyPlan = true;
+            break;
+        }
+    }
+    if (!hasAnyPlan) {
+        return false;
+    }
+
     auto& relationSchedule = translationUnit.getAnalysis<analysis::RelationScheduleAnalysis>();
     auto& recursiveClauses = translationUnit.getAnalysis<analysis::RecursiveClausesAnalysis>();
     auto&& report = translationUnit.getErrorReport();
 
-    Program& program = translationUnit.getProgram();
     for (const analysis::RelationScheduleAnalysisStep& step : relationSchedule.schedule()) {
         const RelationSet& scc = step.computed();
         for (const Relation* rel : scc) {

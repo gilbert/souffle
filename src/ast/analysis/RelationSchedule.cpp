@@ -72,36 +72,22 @@ void RelationScheduleAnalysis::run(const TranslationUnit& translationUnit) {
 }
 
 std::vector<RelationSet> RelationScheduleAnalysis::computeRelationExpirySchedule() {
-    std::vector<RelationSet> relationExpirySchedule;
-    /* Compute for each step in the reverse topological order
-       of evaluating the SCC the set of alive relations. */
     std::size_t numSCCs = topsortSCCGraphAnalysis->order().size();
+    std::vector<RelationSet> relationExpirySchedule(numSCCs);
+    UnorderedRelationSet seen;
 
-    /* Alive set for each step */
-    std::vector<UnorderedRelationSet> alive(numSCCs);
-    /* Resize expired relations sets */
-    relationExpirySchedule.resize(numSCCs);
-
-    /* Compute all alive relations by iterating over all steps in reverse order
-       determine the dependencies */
+    // Iterate in reverse topological order; a relation expires at the last step
+    // where it is referenced as a predecessor.
     for (std::size_t orderedSCC = 1; orderedSCC < numSCCs; orderedSCC++) {
-        /* Add alive set of previous step */
-        alive[orderedSCC].insert(alive[orderedSCC - 1].begin(), alive[orderedSCC - 1].end());
-
-        /* Add predecessors of relations computed in this step */
-        auto scc = topsortSCCGraphAnalysis->order()[numSCCs - orderedSCC];
+        auto step = numSCCs - orderedSCC;
+        auto scc = topsortSCCGraphAnalysis->order()[step];
         for (const Relation* r : sccGraph->getInternalRelations(scc)) {
             for (const Relation* predecessor : precedenceGraph->graph().predecessors(r)) {
-                alive[orderedSCC].insert(predecessor);
+                if (seen.insert(predecessor).second) {
+                    relationExpirySchedule[step].insert(predecessor);
+                }
             }
         }
-
-        /* Compute expired relations in reverse topological order using the set difference of the alive sets
-           between steps. */
-        std::copy_if(alive[orderedSCC].begin(), alive[orderedSCC].end(),
-                std::inserter(relationExpirySchedule[numSCCs - orderedSCC],
-                        relationExpirySchedule[numSCCs - orderedSCC].end()),
-                [&](const Relation* r) { return alive[orderedSCC - 1].count(r) == 0; });
     }
 
     return relationExpirySchedule;

@@ -457,15 +457,67 @@ Own<ast::transform::PipelineTransformer> astTransformationPipeline(Global& glb) 
                     mk<ast::transform::RemoveEmptyRelationsTransformer>(),
                     mk<ast::transform::RemoveRedundantRelationsTransformer>());
 
-    // Magic-Set pipeline
-    auto magicPipeline = mk<ast::transform::PipelineTransformer>(
+    // Magic-Set pipeline (only run if --magic-transform or a relation has the magic qualifier)
+    class IfMagicPipeline : public ast::transform::MetaTransformer {
+        Own<ast::transform::Transformer> inner;
+
+    public:
+        explicit IfMagicPipeline(Own<ast::transform::Transformer> inner) : inner(std::move(inner)) {}
+
+        std::vector<ast::transform::Transformer*> getSubtransformers() const override {
+            return {inner.get()};
+        }
+
+        void setDebugReport() override {
+            if (auto* mt = as<ast::transform::MetaTransformer>(inner)) {
+                mt->setDebugReport();
+            }
+        }
+
+        void setVerbosity(bool v) override {
+            this->verbose = v;
+            if (auto* mt = as<ast::transform::MetaTransformer>(inner)) {
+                mt->setVerbosity(v);
+            }
+        }
+
+        void disableTransformers(const std::set<std::string>& t) override {
+            if (auto* mt = as<ast::transform::MetaTransformer>(inner)) {
+                mt->disableTransformers(t);
+            }
+        }
+
+        std::string getName() const override {
+            return "IfMagicPipeline";
+        }
+
+    private:
+        IfMagicPipeline* cloning() const override {
+            return new IfMagicPipeline(clone(inner));
+        }
+
+        bool transform(ast::TranslationUnit& tu) override {
+            bool active = tu.global().config().has("magic-transform");
+            if (!active) {
+                for (const auto* rel : tu.getProgram().getRelations()) {
+                    if (rel->hasQualifier(RelationQualifier::MAGIC)) {
+                        active = true;
+                        break;
+                    }
+                }
+            }
+            return active ? applySubtransformer(tu, inner.get()) : false;
+        }
+    };
+
+    auto magicPipeline = mk<IfMagicPipeline>(mk<ast::transform::PipelineTransformer>(
             mk<ast::transform::ConditionalTransformer>(
                     glb.config().has("magic-transform"), mk<ast::transform::ExpandEqrelsTransformer>()),
-            mk<ast::transform::MagicSetTransformer>(), 
+            mk<ast::transform::MagicSetTransformer>(),
             mk<ast::transform::ResolveAliasesTransformer>(),
             mk<ast::transform::RemoveRelationCopiesTransformer>(),
             mk<ast::transform::RemoveEmptyRelationsTransformer>(),
-            mk<ast::transform::RemoveRedundantRelationsTransformer>(), clone(equivalencePipeline));
+            mk<ast::transform::RemoveRedundantRelationsTransformer>(), clone(equivalencePipeline)));
 
     // Partitioning pipeline
     auto partitionPipeline =

@@ -29,8 +29,9 @@
 #include "souffle/utility/StreamUtil.h"
 
 #include <algorithm>
-#include <map>
-#include <set>
+#include <cstdint>
+#include <functional>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -39,59 +40,96 @@ namespace souffle::ast::analysis {
 void RecursiveClausesAnalysis::run(const TranslationUnit& translationUnit) {
     Program& program = translationUnit.getProgram();
 
-    // Mapping from a relation to the set of relations that it depends on directly.
-    //
-    // It is the adjacency list of the relations dependency graph.
-    std::map<uint32_t, std::set<uint32_t>> relationUseRelation;
+    // Map QualifiedName index -> dense node id [0..N)
+    std::unordered_map<uint32_t, uint32_t> idMap;
+    auto getId = [&](uint32_t qnIdx) -> uint32_t {
+        auto [it, inserted] = idMap.emplace(qnIdx, static_cast<uint32_t>(idMap.size()));
+        return it->second;
+    };
 
-    // Mapping from a clause to the set of relations that it depends on directly.
-    std::map<const Clause*, std::set<uint32_t>> clauseUseRelation;
+    std::vector<std::vector<uint32_t>> adj;
+    std::vector<std::pair<const Clause*, uint32_t>> clauses;
+    std::vector<std::vector<uint32_t>> clauseUses;
 
-    // Mapping from a clause to its relations.
-    std::map<const Clause*, uint32_t> clauseRelation;
+    const auto& relInfo = program.getRelationInfo();
+    idMap.reserve(relInfo.size() * 2);
+    adj.reserve(relInfo.size());
 
-    std::vector<uint32_t> relations;
-
-    // gather dependencies
-    for (const auto& qninfo : program.getRelationInfo()) {
-        const uint32_t head = qninfo.first.getIndex();
-        relations.emplace_back(head);
+    for (const auto& qninfo : relInfo) {
+        const uint32_t head = getId(qninfo.first.getIndex());
+        if (head >= adj.size()) {
+            adj.resize(head + 1);
+        }
         for (const auto& clause : qninfo.second.clauses) {
-            clauseRelation.emplace(clause.get(), head);
+            std::vector<uint32_t> uses;
             for (const auto& atom : getBodyLiterals<Atom>(*clause)) {
-                const uint32_t rhs = atom->getQualifiedName().getIndex();
-                relationUseRelation[head].emplace(rhs);
-                clauseUseRelation[clause.get()].emplace(rhs);
+                const uint32_t rhs = getId(atom->getQualifiedName().getIndex());
+                if (rhs >= adj.size()) {
+                    adj.resize(rhs + 1);
+                }
+                adj[head].push_back(rhs);
+                uses.push_back(rhs);
+            }
+            if (!uses.empty()) {
+                clauses.emplace_back(clause.get(), head);
+                clauseUses.push_back(std::move(uses));
             }
         }
     }
 
-    // Mapping from a relation to the set of transitively reachable relations
-    // it depends on, including itself.
-    std::map<uint32_t, std::set<uint32_t>> reachableRelation;
+    // Tarjan's SCC algorithm in O(V + E): a clause (head :- ..., rhs, ...) is recursive
+    // iff head and rhs belong to the same SCC (since the edge head -> rhs exists).
+    const uint32_t n = static_cast<uint32_t>(adj.size());
+    std::vector<uint32_t> index(n, UINT32_MAX);
+    std::vector<uint32_t> lowlink(n, 0);
+    std::vector<uint32_t> sccId(n, UINT32_MAX);
+    std::vector<uint8_t> onStack(n, 0);
+    std::vector<uint32_t> stack;
+    stack.reserve(n);
+    uint32_t nextIndex = 0;
+    uint32_t nextScc = 0;
 
-    // called when we discoved that `head` transitively reach `reached`.
-    const std::function<void(uint32_t, uint32_t)> dfs = [&](uint32_t head, uint32_t reached) {
-        reachableRelation[head].emplace(reached);
-        for (uint32_t rel : relationUseRelation[reached]) {
-            if (reachableRelation[head].emplace(rel).second) {
-                // discovered that relation `rel` is reachabel from `head`
-                dfs(head, rel);
+    std::function<void(uint32_t)> strongConnect = [&](uint32_t v) {
+        index[v] = lowlink[v] = nextIndex++;
+        stack.push_back(v);
+        onStack[v] = 1;
+        for (uint32_t w : adj[v]) {
+            if (index[w] == UINT32_MAX) {
+                strongConnect(w);
+                if (lowlink[w] < lowlink[v]) {
+                    lowlink[v] = lowlink[w];
+                }
+            } else if (onStack[w]) {
+                if (index[w] < lowlink[v]) {
+                    lowlink[v] = index[w];
+                }
+            }
+        }
+        if (lowlink[v] == index[v]) {
+            uint32_t cid = nextScc++;
+            while (true) {
+                uint32_t w = stack.back();
+                stack.pop_back();
+                onStack[w] = 0;
+                sccId[w] = cid;
+                if (w == v) {
+                    break;
+                }
             }
         }
     };
 
-    // Compute the transitive closure of reachable (dependencies) relations from each relation.
-    for (const uint32_t head : relations) {
-        // include itself in the closure
-        dfs(head, head);
+    for (uint32_t v = 0; v < n; ++v) {
+        if (index[v] == UINT32_MAX) {
+            strongConnect(v);
+        }
     }
 
-    for (const auto& [clause, rel] : clauseRelation) {
-        for (const uint32_t used : clauseUseRelation[clause]) {
-            if (reachableRelation[used].count(rel) > 0) {
-                // clause is recursive
-                recursiveClauses.emplace(clause);
+    for (std::size_t i = 0; i < clauses.size(); ++i) {
+        const uint32_t headScc = sccId[clauses[i].second];
+        for (uint32_t used : clauseUses[i]) {
+            if (sccId[used] == headScc) {
+                recursiveClauses.emplace(clauses[i].first);
                 break;
             }
         }
