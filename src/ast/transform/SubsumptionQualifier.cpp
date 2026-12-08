@@ -60,14 +60,22 @@ bool SubsumptionQualifierTransformer::transform(TranslationUnit& translationUnit
     bool changed = false;
     Program& program = translationUnit.getProgram();
 
+    UnorderedQualifiedNameSet subsumptiveHeads;
+    for (const auto* clause : program.getClauses()) {
+        if (isA<ast::SubsumptiveClause>(clause)) {
+            subsumptiveHeads.insert(clause->getHead()->getQualifiedName());
+        }
+    }
+    if (subsumptiveHeads.empty()) {
+        return false;
+    }
+
     for (auto* relation : program.getRelations()) {
         // Only concerned with default relations
         if (relation->getRepresentation() != RelationRepresentation::DEFAULT) {
             continue;
         }
-        bool hasSubsumptiveRule = visitExists(program, [&](const ast::SubsumptiveClause& sClause) {
-            return sClause.getHead()->getQualifiedName() == relation->getQualifiedName();
-        });
+        bool hasSubsumptiveRule = subsumptiveHeads.count(relation->getQualifiedName()) != 0;
 
         // rewrite relation representation
         if (relation->getRepresentation() == RelationRepresentation::DEFAULT && hasSubsumptiveRule) {

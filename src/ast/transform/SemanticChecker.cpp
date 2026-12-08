@@ -111,6 +111,7 @@ private:
     const TypeEnvironment& typeEnv = tu.getAnalysis<TypeEnvironmentAnalysis>().getTypeEnvironment();
     const Program& program = tu.getProgram();
     ErrorReport& report = tu.getErrorReport();
+    UnorderedQualifiedNameSet subsumptiveHeads;
 
     void checkAtom(const Clause& parent, const Atom& atom);
     void checkLiteral(const Clause& parent, const Literal& literal);
@@ -164,6 +165,12 @@ SemanticCheckerImpl::SemanticCheckerImpl(TranslationUnit& tu) : tu(tu) {
                     }
                 }
             }
+        }
+    }
+
+    for (const auto* clause : program.getClauses()) {
+        if (isA<ast::SubsumptiveClause>(clause)) {
+            subsumptiveHeads.insert(clause->getHead()->getQualifiedName());
         }
     }
 
@@ -766,9 +773,7 @@ void SemanticCheckerImpl::checkRelation(const Relation& relation) {
     }
 
     // check subsumption relations
-    bool hasSubsumptiveRule = visitExists(program, [&](const ast::SubsumptiveClause& sClause) {
-        return sClause.getHead()->getQualifiedName() == relation.getQualifiedName();
-    });
+    bool hasSubsumptiveRule = subsumptiveHeads.count(relation.getQualifiedName()) != 0;
     if (relation.getRepresentation() == RelationRepresentation::BTREE_DELETE && !hasSubsumptiveRule) {
         report.addWarning(WarnType::NoSubsumptiveRule,
                 "No subsumptive rule for relation " + toString(relation.getQualifiedName()),
